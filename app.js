@@ -120,13 +120,18 @@ function prepareLifeOSPlanUpdate(original,row,today=todayISO()){
    return {name:e.name,sets:e.sets,pauseValue:e.pauseValue,pauseUnit:e.pauseUnit,targetWeight:e.targetWeight,targetReps:e.targetReps};
   });
   const old=Array.isArray(original.planVersions?.[d.di])?original.planVersions[d.di]:[];
-  if(old.some(v=>v?.from>=from))throw Error('Máš vlastní budoucí úpravu pro '+DAYS[d.di]+'. Nový plán jsem nepřepsal. Porovnej je prosím.');
+  // Only an explicitly superseded, already applied Dot plan at this same
+  // future date may be replaced. User edits and later versions still win.
+  const replaces=v=>typeof row.payload.supersedes==='string'&&
+   next.appliedLifeOSPlans.includes(row.payload.supersedes)&&v?.from===from&&v.sourcePatch===row.payload.supersedes;
+  if(old.some(v=>v?.from>=from&&!replaces(v)))throw Error('Máš vlastní budoucí úpravu pro '+DAYS[d.di]+'. Nový plán jsem nepřepsal. Porovnej je prosím.');
+  const kept=old.filter(v=>!replaces(v));
   // A dated plan for recorded sessions always wins; snapshot even early
   // logged future sessions so indices can never acquire another exercise.
   for(const date of Object.keys(original.history||{})){
    if(date>=from&&dayIndex(date)===d.di&&!Array.isArray(next.datePlans[date]))next.datePlans[date]=clone(oldPlan(original,date));
   }
-  const base=old.some(v=>v?.from==='0000-01-01'&&Array.isArray(v.plan))?clone(old):[{from:'0000-01-01',plan:clone(original.plans[d.di]||[])},...clone(old.filter(v=>v?.from!=='0000-01-01'))];
+  const base=kept.some(v=>v?.from==='0000-01-01'&&Array.isArray(v.plan))?clone(kept):[{from:'0000-01-01',plan:clone(original.plans[d.di]||[])},...clone(kept.filter(v=>v?.from!=='0000-01-01'))];
   next.planVersions[d.di]=[...base,{from,plan:exercises,sourcePatch:row.plan_id}];
   next.plans[d.di]=clone(exercises);
   dates.push(from);

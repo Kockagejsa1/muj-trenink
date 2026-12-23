@@ -19,5 +19,25 @@ const late=prepareLifeOSPlanUpdate(original,row,'2026-12-29');assert.equal(late.
 const conflicting=clone(original);conflicting.planVersions[0]=[{from:'2027-01-04',plan:old('New local plan')}];
 assert.throws(()=>prepareLifeOSPlanUpdate(conflicting,row,'2026-12-23'),/vlastní budoucí úpravu/);assert.equal(conflicting.plans[0][0].name,'Original Monday');
 const invalid=clone(row);invalid.payload.days[0].exercises[0].sets=0;assert.throws(()=>prepareLifeOSPlanUpdate(original,invalid,'2026-12-23'),/neplatný cvik/);
+
+const revised=clone(row);revised.plan_id='revision-id';revised.payload.supersedes=row.plan_id;
+revised.payload.days[0].exercises[0].sets=4;
+const previousApplied=clone(result.state);
+const replacement=prepareLifeOSPlanUpdate(previousApplied,revised,'2026-12-23');
+assert.equal(replacement.state.planVersions[0].filter(v=>v.from==='2026-12-28').length,1);
+assert.equal(replacement.state.planVersions[0].at(-1).plan[0].sets,4);
+assert.equal(JSON.stringify(replacement.state.history),JSON.stringify(original.history));
+assert.equal(JSON.stringify(replacement.state.datePlans),JSON.stringify(previousApplied.datePlans));
+assert.equal(prepareLifeOSPlanUpdate(replacement.state,revised,'2026-12-23').changed,false);
+const custom=clone(previousApplied);delete custom.planVersions[0].at(-1).sourcePatch;
+assert.throws(()=>prepareLifeOSPlanUpdate(custom,revised,'2026-12-23'),/vlastní budoucí úpravu/);
+const later=clone(previousApplied);later.planVersions[0].push({from:'2027-01-04',plan:old('Local')});
+assert.throws(()=>prepareLifeOSPlanUpdate(later,revised,'2026-12-23'),/vlastní budoucí úpravu/);
+const noApproval=clone(revised);delete noApproval.payload.supersedes;
+assert.throws(()=>prepareLifeOSPlanUpdate(previousApplied,noApproval,'2026-12-23'),/vlastní budoucí úpravu/);
+const lateRevision=prepareLifeOSPlanUpdate(previousApplied,revised,'2026-12-29');
+assert.equal(lateRevision.state.planVersions[0].find(v=>v.from==='2026-12-28').sourcePatch,row.plan_id);
+assert.equal(lateRevision.state.planVersions[0].at(-1).from,'2027-01-04');
+console.log('PASS: approved revision replaces only matching future Dot plan; history and local edits protected.');
 console.log('PASS: effective dates 28.12/30.12/1.1, all historical and future logged series preserved, dated overrides retained, weight/reps targets, duplicate prevention, late application and conflicts.');
 `,run);
