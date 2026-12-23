@@ -27,11 +27,69 @@ function dayIndex(date){let d=new Date(date+'T12:00:00').getDay();return (d+6)%7
 function esc(s){return String(s).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
 function clone(x){return JSON.parse(JSON.stringify(x))}
 function fmtPause(x){return x.pauseValue+' '+(x.pauseUnit==='sec'?'s':'min')}
-function getPlanForDate(date){
-  const override=state.datePlans&&state.datePlans[date];
-  if(Array.isArray(override)) return override;
+// Weekly plans are versioned by their effective local date. Existing
+// per-date snapshots/overrides and the original localStorage key are retained.
+function basePlanForDate(date){
   const di=dayIndex(date);
-  return Array.isArray(state.plans?.[di])?state.plans[di]:[];
+  const versions=state.planVersions?.[di];
+  let effective=null;
+  if(Array.isArray(versions)) for(const version of versions){
+    if(version && typeof version.from==='string' && version.from<=date &&
+       Array.isArray(version.plan) && (!effective || version.from>effective.from)) effective=version;
+  }
+  return effective ? effective.plan : (Array.isArray(state.plans?.[di])?state.plans[di]:[]);
+}
+function getPlanForDate(date){
+  const override=state.datePlans?.[date];
+  return Array.isArray(override)?override:basePlanForDate(date);
+}
+function effectiveFrom(date,di,today=todayISO()){
+  const start=date<today?today:date;
+  const d=new Date(start+'T12:00:00');
+  d.setDate(d.getDate()+(di-dayIndex(start)+7)%7);
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+// Stored sets are indexed by exercise and set. Only permit an edit to a
+// recorded day if the old exercise remains at that index and every saved
+// set still exists. In particular, adding a fourth set is always safe.
+function compatibleWithHistory(date,working){
+  const di=dayIndex(date),rec=state.history?.[date]?.[di]||{},old=getPlanForDate(date);
+  return Object.keys(rec).every(i=>{
+    const sets=rec[i];
+    if(!Array.isArray(sets)||!sets.some(Boolean)) return true;
+    return !!old[i]&&!!working[i]&&old[i].name===working[i].name&&
+      sets.every((set,k)=>!set||k<Number(working[i].sets));
+  });
+}
+function applyRecurringPlan(di,date,working,today=todayISO()){
+  const from=effectiveFrom(date,di,today);
+  const selectedIsAffected=date>=from;
+  state.datePlans??={};
+  // Keep the plans of other already-recorded dates, even if a future
+  // date was logged early. Never change any historical date override.
+  for(const d of Object.keys(state.history||{})){
+    if(dayIndex(d)!==di||d<from||(selectedIsAffected&&d===date)) continue;
+    if(!Array.isArray(state.datePlans[d]))state.datePlans[d]=clone(getPlanForDate(d));
+  }
+  let preservedSelected=false;
+  if(selectedIsAffected){
+    if(compatibleWithHistory(date,working)){
+      // An existing dated snapshot used to hide edits to the weekly plan.
+      // Update the explicitly selected day if the recorded sets are safe.
+      if(Array.isArray(state.datePlans[date])||isStarted(date,di))state.datePlans[date]=clone(working);
+    }else{
+      state.datePlans[date]=clone(getPlanForDate(date));
+      preservedSelected=true;
+    }
+  }
+  if(!state.planVersions||typeof state.planVersions!=='object') state.planVersions={};
+  const old=state.planVersions[di];
+  const versions=Array.isArray(old)&&old.some(v=>v?.from==='0000-01-01'&&Array.isArray(v.plan))
+    ?old.filter(v=>v&&typeof v.from==='string'&&Array.isArray(v.plan))
+    :[{from:'0000-01-01',plan:clone(state.plans[di]||[])}];
+  state.planVersions[di]=[...versions.filter(v=>v.from<from),{from,plan:clone(working)}];
+  state.plans[di]=clone(working);
+  return {from,preservedSelected};
 }
 function isExerciseComplete(date,di,i){const rec=state.history[date]?.[di]?.[i];const plan=getPlanForDate(date);return !!plan[i]&&Array.isArray(rec)&&Array.from({length:plan[i].sets},(_,k)=>!!rec[k]).every(Boolean)}
 function isComplete(date,di){const rec=state.history[date]?.[di];const plan=getPlanForDate(date);return plan.length>0&&plan.every((e,i)=>Array.from({length:e.sets},(_,k)=>!!rec?.[i]?.[k]).every(Boolean))}
@@ -45,7 +103,7 @@ h+=`<section class="dailyProgress ${isComplete(state.selectedDate,di)?'dailyDone
 h+=`<button class="blue full" id="start">📅 ${isComplete(state.selectedDate,di)?'ZOBRAZIT DNEŠNÍ TRÉNINK':'ZAHÁJIT TRÉNINK'}</button><div class="sectionGap"></div>`;
 h+=`<div class="row"><div class="label">CVIK</div><div class="grow exerciseDropdown" id="exerciseDropdown"><button type="button" class="valueBtn full" id="exerciseDropBtn">${ex?esc(ex.name):'Žádný cvik'} ▾</button><div class="exerciseMenu hidden" id="exerciseMenu">${plan.map((e,i)=>`<button type="button" class="exerciseOption" data-ex-index="${i}"><span>${esc(e.name)}</span>${isExerciseComplete(state.selectedDate,di,i)?'<b class="greenCheck">✓</b>':''}</button>`).join('')||'<div class="exerciseEmpty">Žádný cvik</div>'}</div></div></div>`;
 h+=`<div class="exercisePos">${ex?`CVIK ${cur+1} / ${plan.length}`:''}</div><div class="exerciseName">${ex?esc(ex.name):'Žádný cvik'}</div><div class="exerciseInfo">${ex?`${ex.sets} sérií • pauza ${fmtPause(ex)}`:''}</div>`;
-if(ex){const rec=state.history[state.selectedDate]?.[di]?.[cur]||[];const done=Array.from({length:ex.sets},(_,i)=>!!rec[i]).every(Boolean);let prevRec=[];Object.keys(state.history||{}).sort().reverse().some(d=>{if(d>=state.selectedDate)return false;const r=state.history[d]?.[di]?.[cur];if(r&&Array.isArray(r)&&r.length){prevRec=r;return true}return false});h+=`<div class="status ${done?'ok':'bad'}">${done?'✓ SPLNĚNO':'• NEDOKONČENO'}</div>`;h+=`<div id="sets">${Array.from({length:ex.sets},(_,i)=>{const v=rec[i]||{};const pv=prevRec[i]||{};const prevNote=(pv.weight||pv.reps)?`<div class="previousSet">Minulá: ${pv.weight?esc(pv.weight)+' kg':''}${pv.weight&&pv.reps?' × ':''}${pv.reps?esc(pv.reps)+' opak.':''}</div>`:'';return `<div class="setBox"><div class="setTitle">SÉRIE ${i+1}</div>${prevNote}<div class="setRow"><label>VÁHA (kg)<input inputmode="decimal" data-set="${i}" data-field="weight" value="${esc(v.weight??'')}"></label><label>OPAKOVÁNÍ<input inputmode="numeric" data-set="${i}" data-field="reps" value="${esc(v.reps??'')}"></label></div><button class="blue wide" data-save-set="${i}">ULOŽIT SÉRII</button></div>`}).join('')}</div>`}
+if(ex){const rec=state.history[state.selectedDate]?.[di]?.[cur]||[];const done=Array.from({length:ex.sets},(_,i)=>!!rec[i]).every(Boolean);let prevRec=[];Object.keys(state.history||{}).sort().reverse().some(d=>{if(d>=state.selectedDate)return false;const oldPlan=getPlanForDate(d);const oldIndex=oldPlan[cur]?.name===ex.name?cur:oldPlan.findIndex(e=>e.name===ex.name);const r=oldIndex>=0?state.history[d]?.[di]?.[oldIndex]:null;if(r&&Array.isArray(r)&&r.length){prevRec=r;return true}return false});h+=`<div class="status ${done?'ok':'bad'}">${done?'✓ SPLNĚNO':'• NEDOKONČENO'}</div>`;h+=`<div id="sets">${Array.from({length:ex.sets},(_,i)=>{const v=rec[i]||{};const pv=prevRec[i]||{};const prevNote=(pv.weight||pv.reps)?`<div class="previousSet">Minulá: ${pv.weight?esc(pv.weight)+' kg':''}${pv.weight&&pv.reps?' × ':''}${pv.reps?esc(pv.reps)+' opak.':''}</div>`:'';return `<div class="setBox"><div class="setTitle">SÉRIE ${i+1}</div>${prevNote}<div class="setRow"><label>VÁHA (kg)<input inputmode="decimal" data-set="${i}" data-field="weight" value="${esc(v.weight??'')}"></label><label>OPAKOVÁNÍ<input inputmode="numeric" data-set="${i}" data-field="reps" value="${esc(v.reps??'')}"></label></div><button class="blue wide" data-save-set="${i}">ULOŽIT SÉRII</button></div>`}).join('')}</div>`}
 h+=`<div id="timer" class="timer"><div id="timerText" class="time">00:00</div><button class="ghost" id="skip">PŘESKOČIT</button></div><div class="note"></div>`;
 h+=`<div class="actions"><button class="blue" id="prev">‹ PŘEDCHOZÍ CVIK</button><button class="blue" id="next">DALŠÍ CVIK ›</button></div>`;
 h+=`<div class="actions"><button class="blue" id="edit">✎ UPRAVIT PLÁN</button><button class="blue" id="history">HISTORIE / STATISTIKY</button></div>`;
@@ -54,7 +112,7 @@ h+=`<button class="blue wide" id="timerSetting">ČASOVAČ: ${state.timerEnabled?
 h+=`<button class="blue wide" id="soundSetting">🔊 HLASITOST UPOZORNĚNÍ: ${Number(state.soundVolume??80)} %</button>`;
 document.getElementById('app').innerHTML=h;bindMain(di,cur);}
 function bindMain(di,cur){document.getElementById('date').onclick=showDatePicker;document.getElementById('start').onclick=()=>{state.selectedDate=todayISO();save();render()};const dropBtn=document.getElementById('exerciseDropBtn'),menu=document.getElementById('exerciseMenu');if(dropBtn&&menu){dropBtn.onclick=()=>menu.classList.toggle('hidden');menu.querySelectorAll('[data-ex-index]').forEach(b=>b.onclick=()=>{try{sessionStorage.setItem('currentEx',b.dataset.exIndex)}catch(e){}menu.classList.add('hidden');render()});document.addEventListener('click',function closeDrop(e){const wrap=document.getElementById('exerciseDropdown');if(wrap&&!wrap.contains(e.target)){menu.classList.add('hidden');document.removeEventListener('click',closeDrop)} });}document.getElementById('prev').onclick=()=>{if(cur>0){sessionStorage.setItem('currentEx',cur-1);render()}};document.getElementById('next').onclick=()=>{if(cur<getPlanForDate(state.selectedDate).length-1){sessionStorage.setItem('currentEx',cur+1);render()}};document.getElementById('edit').onclick=showEditor;document.getElementById('history').onclick=showHistory;document.getElementById('backup').onclick=backupMenu;document.getElementById('theme').onclick=()=>{state.dark=!state.dark;save();render()};document.getElementById('timerSetting').onclick=()=>{state.timerEnabled=!state.timerEnabled;save();if(!state.timerEnabled)stopTimer();render()};document.getElementById('soundSetting').onclick=showSoundSettings;document.querySelectorAll('[data-save-set]').forEach(b=>b.onclick=()=>saveSet(di,cur,Number(b.dataset.saveSet)));}
-function saveSet(di,cur,i){const box=document.querySelector(`.setBox:nth-child(${i+1})`);const w=box.querySelector('[data-field="weight"]').value.trim();const r=box.querySelector('[data-field="reps"]').value.trim();if(!w||!r||!Number.isFinite(Number(w.replace(',','.')))||Number(w.replace(',','.'))<0||!/^\d+$/.test(r)||Number(r)<1){alert('Zadej platnou nezápornou váhu a kladný počet opakování.');return}state.history[state.selectedDate]??={};state.history[state.selectedDate][di]??={};state.history[state.selectedDate][di][cur]??=[];state.history[state.selectedDate][di][cur][i]={weight:w,reps:r};save();render();if(state.timerEnabled&&i<getPlanForDate(state.selectedDate)[cur].sets-1)startTimer(getPlanForDate(state.selectedDate)[cur].pauseValue,getPlanForDate(state.selectedDate)[cur].pauseUnit)}
+function saveSet(di,cur,i){const box=document.querySelector(`.setBox:nth-child(${i+1})`);const w=box.querySelector('[data-field="weight"]').value.trim();const r=box.querySelector('[data-field="reps"]').value.trim();if(!w||!r||!Number.isFinite(Number(w.replace(',','.')))||Number(w.replace(',','.'))<0||!/^\d+$/.test(r)||Number(r)<1){alert('Zadej platnou nezápornou váhu a kladný počet opakování.');return}state.datePlans??={};if(!Array.isArray(state.datePlans[state.selectedDate]))state.datePlans[state.selectedDate]=clone(getPlanForDate(state.selectedDate));state.history[state.selectedDate]??={};state.history[state.selectedDate][di]??={};state.history[state.selectedDate][di][cur]??=[];state.history[state.selectedDate][di][cur][i]={weight:w,reps:r};save();render();if(state.timerEnabled&&i<getPlanForDate(state.selectedDate)[cur].sets-1)startTimer(getPlanForDate(state.selectedDate)[cur].pauseValue,getPlanForDate(state.selectedDate)[cur].pauseUnit)}
 let timerId=null;
 let timerEndAt=0;
 let timerTotalSec=0;
@@ -95,16 +153,16 @@ function showEditor(){
   const date=state.selectedDate;
   const day=DAYS[di];
   const root=document.getElementById('modalRoot');
-  root.innerHTML=`<div class="modalBack" id="editChoice"><div class="modal lightEditor"><div class="modalHead">UPRAVIT PLÁN</div><div class="dialog"><p><b>${day}</b> – ${formatDateCz(date)}</p><p>Vyber, co chceš upravit:</p></div><div class="modalButtons" style="flex-direction:column"><button class="blue wide" id="editBase">UPRAVIT CELÝ PLÁN – ${day}</button><button class="blue wide" id="editDate">UPRAVIT POUZE ${formatDateCz(date)}</button><button class="ghost wide" id="cancelEditChoice">ZRUŠIT</button></div></div></div>`;
+  root.innerHTML=`<div class="modalBack" id="editChoice"><div class="modal lightEditor"><div class="modalHead">UPRAVIT PLÁN</div><div class="dialog"><p><b>${day}</b> – ${formatDateCz(date)}</p><p>Vyber, co chceš upravit:</p></div><div class="modalButtons" style="flex-direction:column"><button class="blue wide" id="editBase">UPRAVIT CELÝ PLÁN – ${day} ODTEĎ</button><button class="blue wide" id="editDate">UPRAVIT POUZE ${formatDateCz(date)}</button><button class="ghost wide" id="cancelEditChoice">ZRUŠIT</button></div></div></div>`;
   document.getElementById('cancelEditChoice').onclick=()=>root.innerHTML='';
-  document.getElementById('editBase').onclick=()=>openEditor(di,clone(state.plans[di]||[]),date,'base');
+  document.getElementById('editBase').onclick=()=>openEditor(di,clone(basePlanForDate(effectiveFrom(date,di))),date,'base');
   document.getElementById('editDate').onclick=()=>openEditor(di,clone(getPlanForDate(date)),date,'date');
 }
 function openEditor(di,working,date,mode){
   const root=document.getElementById('modalRoot');
   const hasOverride=Array.isArray(state.datePlans&&state.datePlans[date]);
   const title=mode==='base'?`UPRAVIT ZÁKLADNÍ PLÁN – ${DAYS[di]}`:`UPRAVIT POUZE ${formatDateCz(date)}`;
-  root.innerHTML=`<div class="modalBack"><div class="modal lightEditor"><div class="modalHead">${esc(title)}</div><div class="dialog"><p>${mode==='base'?'Tato změna se projeví u všech '+DAYS[di]+' bez vlastní úpravy data.':'Tato změna platí pouze pro '+formatDateCz(date)+'.'}</p></div><div id="editorList" class="modalScroll"></div><div class="modalButtons"><button class="blue" id="copyPlan">KOPÍROVAT PLÁN</button><button class="blue" id="pastePlan">VLOŽIT PLÁN</button></div><div class="modalScroll" style="overflow:visible"><button class="blue wide" id="pickExercises">+ Vybrat cviky z knihovny</button><button class="ghost wide" id="addExercise">+ Vlastní nový cvik</button></div><div class="editorBottom"><button class="blue" id="backEdit">ZPĚT</button><button class="blue" id="saveEdit">ULOŽIT ZMĚNY</button></div>${mode==='date'&&hasOverride?'<div class="modalScroll" style="overflow:visible"><button class="ghost wide" id="resetDatePlan">↩ POUŽÍT ZÁKLADNÍ PLÁN PRO TENTO DEN</button></div>':''}</div></div>`;
+  root.innerHTML=`<div class="modalBack"><div class="modal lightEditor"><div class="modalHead">${esc(title)}</div><div class="dialog"><p>${mode==='base'?'Plán platí od '+formatDateCz(effectiveFrom(date,di))+' pro všechny následující '+DAYS[di]+'. Minulé dny zůstanou beze změny. Vlastní úpravy ostatních dat jsou zachovány; u vybraného dne se změna použije jen pokud zachová uložené série.':'Tato změna platí pouze pro '+formatDateCz(date)+'.'}</p></div><div id="editorList" class="modalScroll"></div><div class="modalButtons"><button class="blue" id="copyPlan">KOPÍROVAT PLÁN</button><button class="blue" id="pastePlan">VLOŽIT PLÁN</button></div><div class="modalScroll" style="overflow:visible"><button class="blue wide" id="pickExercises">+ Vybrat cviky z knihovny</button><button class="ghost wide" id="addExercise">+ Vlastní nový cvik</button></div><div class="editorBottom"><button class="blue" id="backEdit">ZPĚT</button><button class="blue" id="saveEdit">ULOŽIT ZMĚNY</button></div>${mode==='date'&&hasOverride?'<div class="modalScroll" style="overflow:visible"><button class="ghost wide" id="resetDatePlan">↩ POUŽÍT ZÁKLADNÍ PLÁN PRO TENTO DEN</button></div>':''}</div></div>`;
   const list=document.getElementById('editorList');
   function library(){const all=[...(state.exerciseLibrary||[]),...state.plans.flat(),...Object.values(state.datePlans||{}).flat(),...(state.copiedPlan||[]),...working];const map=new Map();for(const e of all){if(e&&typeof e.name==='string'&&e.name.trim()&&e.name!=='Nový cvik')map.set(e.name.trim().toLocaleLowerCase('cs'),e)}return [...map.values()].sort((a,b)=>a.name.localeCompare(b.name,'cs'))}
   function remember(){state.exerciseLibrary=clone(library())}
@@ -114,8 +172,23 @@ function openEditor(di,working,date,mode){
   function syncEditor(){document.querySelectorAll('.editorCard').forEach(card=>{const i=+card.dataset.i;working[i].name=clean(card.querySelector('.name').value)||'Nový cvik';working[i].sets=Math.max(1,Math.min(10,parseInt(card.querySelector('.sets').value)||1));working[i].pauseValue=Math.max(0,parseInt(card.querySelector('.pause').value)||0);working[i].pauseUnit=card.querySelector('.unitSelect').value})}
   function close(){root.innerHTML=''}
   document.getElementById('backEdit').onclick=close;
-  document.getElementById('saveEdit').onclick=()=>{syncEditor();remember();if(mode==='base'){for(const d of Object.keys(state.history)){if(dayIndex(d)===di&&!Array.isArray(state.datePlans[d]))state.datePlans[d]=clone(state.plans[di]||[])}state.plans[di]=clone(working)}else{if(isStarted(date,di)&&JSON.stringify(working)!==JSON.stringify(getPlanForDate(date))){alert('Tento trénink už obsahuje záznamy. Kvůli ochraně historie uprav základní plán nebo vyber jiné datum.');return}state.datePlans??={};state.datePlans[date]=clone(working)}save();close();render()};
-  if(document.getElementById('resetDatePlan'))document.getElementById('resetDatePlan').onclick=()=>{if(isStarted(date,di)){alert('Tento trénink už obsahuje záznamy. Plán nelze bezpečně obnovit.');return}if(confirm('Zrušit úpravu pouze pro '+formatDateCz(date)+' a použít základní plán?')){delete state.datePlans[date];save();close();render()}};
+  document.getElementById('saveEdit').onclick=()=>{
+    syncEditor();
+    if(mode==='base'){
+      remember();
+      const result=applyRecurringPlan(di,date,working);
+      save();close();render();
+      if(result.preservedSelected)alert('Plán pro další termíny je uložený. Vybraný den obsahuje série, které by změna poškodila, takže jeho plán zůstal původní.');
+    }else{
+      if(isStarted(date,di)&&((date<todayISO()&&JSON.stringify(working)!==JSON.stringify(getPlanForDate(date)))||!compatibleWithHistory(date,working))){
+        alert('Změna by poškodila záznamy tohoto tréninku. U dnešního tréninku můžeš přidat série, které zachovají všechny dosud uložené hodnoty. Minulé zaznamenané tréninky zůstávají nedotčené.');
+        return;
+      }
+      remember();state.datePlans??={};state.datePlans[date]=clone(working);
+      save();close();render();
+    }
+  };
+  if(document.getElementById('resetDatePlan'))document.getElementById('resetDatePlan').onclick=()=>{if(isStarted(date,di)&&(date<todayISO()||!compatibleWithHistory(date,basePlanForDate(date)))){alert('Tento trénink obsahuje záznamy, které by obnovení mohlo poškodit. Plán zůstává beze změny.');return}if(confirm('Zrušit úpravu pouze pro '+formatDateCz(date)+' a použít základní plán?')){delete state.datePlans[date];save();close();render()}};
   document.getElementById('copyPlan').onclick=()=>{syncEditor();state.copiedPlan=clone(working);state.copiedDay=mode==='base'?DAYS[di]:formatDateCz(date);save();alert('Plán zkopírován.')};
   document.getElementById('pastePlan').onclick=()=>{if(!state.copiedPlan){alert('Nejdříve zkopíruj některý plán.');return}if(confirm('Nahradit tento plán zkopírovaným plánem?')){working=clone(state.copiedPlan);rebuild()}};
   document.getElementById('pickExercises').onclick=()=>choose(null);

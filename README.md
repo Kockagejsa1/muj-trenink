@@ -10,3 +10,9 @@ Tato verze zachovává existující úložiště `mujTreninkPWA_v1` a nepřepisu
 - U data s vlastní úpravou lze zvolit „POUŽÍT ZÁKLADNÍ PLÁN PRO TENTO DEN“.
 
 Poznámka: běžná PWA/Chrome nemůže zaručit přehrání zvuku po celou dobu, kdy je telefon zcela uzamčen a Chrome je systémem uspán. Po probuzení se ale čas dopočítá podle skutečného času.
+
+
+## Aktualizace v97
+- Hromadná změna týdenního plánu platí od vybraného dne, nejdříve od dnešního data, a zachovává všechny předchozí dny i jejich evidované série. Vlastní úpravy jiných jednotlivých termínů zůstávají zachovány.
+- U dnešního rozpracovaného tréninku lze bezpečně přidat série (např. ze tří na čtyři), pokud původní uložené série zůstanou zachované. Neplatné změny, které by přepsaly záznamy, jsou odmítnuty.
+- Automatický test: `node tests/plan-regression.cjs`.
