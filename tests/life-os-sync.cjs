@@ -21,6 +21,7 @@ function fixture(seed=initial,cloud=initial){
   }
   assert.match(opt.headers.Authorization,/^Bearer access-/);
   if(u.pathname==='/auth/v1/logout'){assert.equal(u.searchParams.get('scope'),'local');return res(null,204);}
+  if(u.pathname==='/rest/v1/training_plan_updates'){assert.equal(opt.method,'GET');assert.equal(u.searchParams.get('user_id'),'eq.'+uid);return res([{plan_id:'test-plan',effective_from:'2026-12-28',payload:{days:[{di:0,from:'2026-12-28',exercises:[{name:'Test',sets:2,pauseValue:90,pauseUnit:'sec',targetWeight:'20',targetReps:'8–12'}]}]}}]);}
   assert.equal(u.pathname,'/rest/v1/training_state');
   if(opt.method==='GET'){assert.equal(u.searchParams.get('user_id'),'eq.'+uid);return res(row?[row]:[]);}
   if(opt.method==='POST'){assert.equal(body.user_id,uid);assert.equal(row,null);row={payload:clone(body.payload),revision:1,updated_at:new Date(now++).toISOString()};return res([row],201);}
@@ -71,3 +72,5 @@ test('first cloud creation requires non-empty history and explicit opt-in',async
  const f=fixture(initial,null);await f.sign();assert.equal(await f.client.enable(()=>false),false);assert.equal(f.writes,0);assert.equal(await f.client.enable(()=>true),true);assert.equal(f.row.revision,1);assert.equal(f.writes,1);
  const g=fixture({...initial,history:{}},null);await g.sign();await assert.rejects(g.client.enable(()=>true),/prázdná/);assert.equal(g.writes,0);
 });
+
+test('approved training plan delivery is authenticated and read-only; does not replace workout data',async()=>{const f=fixture();await f.sign();const before=f.local.getItem(STATE),pending=await f.client.checkPlanUpdate(true);assert.equal(pending.plan_id,'test-plan');assert.equal(pending.effective_from,'2026-12-28');assert.equal(f.local.getItem(STATE),before);assert.equal(f.writes,0);assert.ok(f.calls.some(c=>c.path.endsWith('training_plan_updates')&&c.method==='GET'));});

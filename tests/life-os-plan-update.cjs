@@ -1,0 +1,23 @@
+const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const src=fs.readFileSync(__dirname+'/../app.js','utf8');
+const run=vm.createContext({window:{addEventListener(){}},localStorage:{getItem(){return null},setItem(){}},Date,console,assert});
+vm.runInContext(src.slice(0,src.indexOf('function render()')),run);
+vm.runInContext(`
+const old=(name='Old',sets=3)=>[{name,sets,pauseValue:2,pauseUnit:'min'}];
+const original={plans:[old('Original Monday'),[],old('Original Wednesday'),[],old('Original Friday'),[],[]],history:{'2026-12-21':{0:{0:[{weight:'20',reps:'12'}]}},'2026-12-30':{2:{0:[{weight:'25',reps:'8'}]}}},datePlans:{'2026-12-24':old('Override')},planVersions:{2:[{from:'0000-01-01',plan:old('Original Wednesday')},{from:'2026-12-23',plan:old('Previous Wednesday',4)}]},selectedDate:'2026-12-23'};
+const exercise={name:'Test exercise',sets:2,pauseValue:120,pauseUnit:'sec',targetWeight:'20–25',targetReps:'8–12'};
+const row={plan_id:'test-plan-id',effective_from:'2026-12-28',payload:{days:[{di:0,from:'2026-12-28',exercises:[exercise]},{di:2,from:'2026-12-30',exercises:[exercise]},{di:4,from:'2027-01-01',exercises:[exercise]}]}};
+const saved=JSON.stringify(original);let result=prepareLifeOSPlanUpdate(original,row,'2026-12-23');
+assert.equal(result.changed,true);assert.equal(JSON.stringify(original),saved);assert.equal(JSON.stringify(result.state.history),JSON.stringify(original.history));
+state=result.state;
+assert.equal(getPlanForDate('2026-12-21')[0].name,'Original Monday');assert.equal(getPlanForDate('2026-12-23')[0].name,'Previous Wednesday');assert.equal(getPlanForDate('2026-12-25')[0].name,'Original Friday');
+assert.equal(getPlanForDate('2026-12-28')[0].name,'Test exercise');assert.equal(getPlanForDate('2026-12-28')[0].targetWeight,'20–25');
+assert.equal(getPlanForDate('2026-12-30')[0].name,'Previous Wednesday');assert.equal(getPlanForDate('2027-01-06')[0].name,'Test exercise');assert.equal(getPlanForDate('2027-01-01')[0].name,'Test exercise');
+assert.equal(getPlanForDate('2026-12-24')[0].name,'Override');
+assert.equal(prepareLifeOSPlanUpdate(state,row,'2026-12-23').changed,false);
+const late=prepareLifeOSPlanUpdate(original,row,'2026-12-29');assert.equal(late.dates[0],'2027-01-04');
+const conflicting=clone(original);conflicting.planVersions[0]=[{from:'2027-01-04',plan:old('New local plan')}];
+assert.throws(()=>prepareLifeOSPlanUpdate(conflicting,row,'2026-12-23'),/vlastní budoucí úpravu/);assert.equal(conflicting.plans[0][0].name,'Original Monday');
+const invalid=clone(row);invalid.payload.days[0].exercises[0].sets=0;assert.throws(()=>prepareLifeOSPlanUpdate(original,invalid,'2026-12-23'),/neplatný cvik/);
+console.log('PASS: effective dates 28.12/30.12/1.1, all historical and future logged series preserved, dated overrides retained, weight/reps targets, duplicate prevention, late application and conflicts.');
+`,run);

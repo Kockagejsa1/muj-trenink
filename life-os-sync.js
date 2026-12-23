@@ -46,7 +46,7 @@
  }
  const failure=(m,status)=>Object.assign(new Error(m),{status});
  function validSession(s){return obj(s)&&typeof s.access_token==='string'&&typeof s.refresh_token==='string'&&typeof s.user?.id==='string'&&Number.isFinite(s.expires_at);}
- let session=null,remote=null,checked=false,busy=false,dirty=false,timer=null,ui=null,message='Nejprve se přihlas ke svému účtu Life OS.';
+ let session=null,remote=null,checked=false,busy=false,dirty=false,timer=null,ui=null,pendingPlan=null,message='Nejprve se přihlas ke svému účtu Life OS.';
  // Persistent auth is created ONLY after the user's explicit device opt-in.
  // Session auth contains tokens only, never email/password or the full user object.
  function slim(s){let expires=Number(s.expires_at);if(!Number.isFinite(expires))expires=Math.floor(deps.now()/1000)+Number(s.expires_in||3600);
@@ -58,7 +58,7 @@
   if(m?.remember===true&&m.userId===session.user.id){D.setItem(AUTH,JSON.stringify(session));remove(S,AUTH);}
   else S.setItem(AUTH,JSON.stringify(session));
  }
- function clearSession(){const id=session?.user.id;session=null;remote=null;checked=false;if(!id||safeRead(S,AUTH)?.user?.id===id)remove(S,AUTH);if(!id||safeRead(D,AUTH)?.user?.id===id)remove(D,AUTH);}
+ function clearSession(){const id=session?.user.id;session=null;remote=null;checked=false;pendingPlan=null;if(!id||safeRead(S,AUTH)?.user?.id===id)remove(S,AUTH);if(!id||safeRead(D,AUTH)?.user?.id===id)remove(D,AUTH);}
  function stopTimer(){if(timer!==null){deps.cancel(timer);timer=null;}}
  function stateSummary(){
   const m=getMeta(),active=!!session&&m?.userId===session.user.id&&m.enabled&&!m.paused;
@@ -123,7 +123,7 @@
  }
  async function login(email,password){const result=slim(await raw('/auth/v1/token?grant_type=password','POST',{email:email.trim(),password}));
   const m=getMeta();if(m&&m.userId!==result.user.id){putMeta({userId:result.user.id,remember:false,enabled:false,paused:false});remove(D,AUTH);}
-  session=result;persistSession(session);remote=null;checked=false;const row=await read();
+  session=result;persistSession(session);remote=null;checked=false;pendingPlan=null;const row=await read();
   setMessage(row?'Přihlášeno. Cloudová kopie načtena.':'Přihlášeno. V cloudu zatím není kopie.');
   return row;
  }
@@ -201,9 +201,42 @@
   const old=D.getItem(STATE);if(old)D.setItem('mujTreninkPWA_precloud_'+deps.now(),old);
   disable();D.setItem(STATE,JSON.stringify(row.payload));return true;
  }
+
+ const planPath=id=>'/rest/v1/training_plan_updates?user_id=eq.'+encodeURIComponent(id)+'&select=plan_id,effective_from,payload,created_at&order=created_at.desc&limit=1';
+ async function checkPlanUpdate(announce=false){
+  const current=await ensureSession();const rows=await request(planPath(current.user.id));
+  if(!Array.isArray(rows)||rows.length>1)throw failure('Odpověď s tréninkovým plánem není platná.');
+  const row=rows[0]||null;
+  if(row&&(!row.plan_id||!row.effective_from||!Array.isArray(row.payload?.days)))throw failure('Připravený plán není platný.');
+  pendingPlan=row&&!(root?.isLifeOSPlanApplied?.(row.plan_id))?row:null;
+  if(pendingPlan)setMessage('Dot připravil nový plán od '+fmtDate(pendingPlan.effective_from)+'. Klepni na Použít připravený plán. Historie zůstane beze změny.');
+  else if(announce)setMessage('Žádný další plán od Dota nečeká.');
+  else changed();
+  return pendingPlan;
+ }
+ function fmtDate(date){const a=String(date||'').split('-');return a.length===3?Number(a[2])+'. '+Number(a[1])+'. '+a[0]:String(date||'');}
+ async function applyPendingPlan(){
+  if(!root?.applyLifeOSPlanUpdate)throw failure('Obnov aplikaci, aby se načetla podpora nových plánů.');
+  const row=await checkPlanUpdate(false);
+  if(!row){setMessage('Plán už je použitý, nebo žádný není připraven.');return false;}
+  const result=root.applyLifeOSPlanUpdate(row);
+  pendingPlan=null;
+  if(!result.changed){setMessage('Tento plán už máš v telefonu.');return false;}
+  const dates=result.dates.map(fmtDate).join(', ');
+  setMessage('Nový plán uložen pro budoucí tréninky ('+dates+'). Historické série zůstaly zachované. '+(getMeta()?.enabled?'Automatická záloha jej odešle.':'Pro cloudovou kopii použij Odeslat do cloudu.'));
+  return true;
+ }
+ function renderPlanNotice(){
+  if(!root)return;
+  const el=document.getElementById('trainingPlanNotice');
+  if(el){const row=pendingPlan&&!root.isLifeOSPlanApplied?.(pendingPlan.plan_id)?pendingPlan:null;el.hidden=!row;el.style.display=row?'':'none';
+   if(row){el.textContent='NOVÝ PLÁN OD DOTA • od '+fmtDate(row.effective_from)+' – POUŽÍT';el.disabled=busy;el.onclick=()=>run(applyPendingPlan).then(ok=>{if(ok&&getMeta()?.enabled)schedule(250)});}
+  }
+ }
+
  function fmtTime(v){if(!v)return 'zatím neověřeno';const d=new Date(v);return Number.isNaN(d.getTime())?'zatím neověřeno':new Intl.DateTimeFormat('cs-CZ',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Prague'}).format(d);}
  function downloadFile(payload){const url=URL.createObjectURL(new Blob([JSON.stringify(payload,null,2)],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download='muj-trenink-life-os-zaloha.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),500);}
- function renderIndicator(){if(!root)return;const el=document.getElementById('trainingCloudIndicator');if(!el)return;const v=stateSummary();el.textContent='☁ LIFE OS • '+v.label+(v.lastAt?' • '+fmtTime(v.lastAt):'');
+ function renderIndicator(){if(!root)return;renderPlanNotice();const el=document.getElementById('trainingCloudIndicator');if(!el)return;const v=stateSummary();el.textContent='☁ LIFE OS • '+v.label+(v.lastAt?' • '+fmtTime(v.lastAt):'');
   el.dataset.state=v.paused?'paused':v.active?'active':'off';el.onclick=()=>{if(ui){ui.details.open=true;ui.panel.scrollIntoView({block:'start',behavior:'smooth'});}};}
  function renderUi(){if(!ui)return;const v=stateSummary(),q=s=>ui.panel.querySelector(s),m=getMeta();
   q('[data-cloud-status]').textContent=(v.label==='Automaticky'?'Automatické zálohy zapnuté':v.label)+(v.lastAt?' • poslední ověřená kopie '+fmtTime(v.lastAt):'');
@@ -213,31 +246,32 @@
   q('[data-cloud-commands]').hidden=!v.signedIn;
   q('[data-a="enable"]').hidden=v.active;
   q('[data-a="disable"]').hidden=!v.active&&!m?.enabled;
+  q('[data-a="plan"]').textContent=pendingPlan?'Použít připravený plán':'Načíst plán od Dota';
   ui.panel.querySelectorAll('button').forEach(b=>b.disabled=busy);
   // The pane remains expanded and does not recreate credential inputs on every save.
   renderIndicator();
  }
- function mount(){const panel=document.createElement('section');panel.className='lifeos-panel';panel.innerHTML='<details><summary>☁ Life OS – cloudová záloha</summary><p class="lifeos-status" data-cloud-status></p><p data-cloud-remote></p><p>Tréninky zůstávají v telefonu. Automatická záloha funguje po přihlášení a zapnutí na vlastním zařízení. Cloud se nikdy automaticky nestahuje.</p><form data-cloud-login><label>E-mail účtu Life OS<input type="email" autocomplete="username" required></label><label>Heslo<input type="password" autocomplete="current-password" required></label><button class="blue full" type="submit">Přihlásit se</button></form><div data-cloud-commands hidden><button class="blue full" type="button" data-a="enable">Zapnout automatické zálohování</button><button class="ghost full" type="button" data-a="disable">Vypnout automatické zálohování</button><button class="blue full" type="button" data-a="upload">Odeslat do cloudu</button><button class="ghost full" type="button" data-a="refresh">Obnovit stav cloudu</button><button class="ghost full" type="button" data-a="export">Stáhnout cloudovou zálohu (JSON)</button><button class="ghost full" type="button" data-a="restore">Obnovit telefon z cloudu</button><button class="ghost full" type="button" data-a="logout">Odhlásit se</button></div><p role="status" aria-live="polite" data-cloud-message></p><p class="lifeos-note">Při zapnutí se v zařízení zapamatuje přihlášení, nikoli heslo. Odhlášení ho odstraní. Bez internetu se data uloží místně, kopie se odešle po opětovném připojení.</p></details>';
+ function mount(){const panel=document.createElement('section');panel.className='lifeos-panel';panel.innerHTML='<details><summary>☁ Life OS – cloudová záloha</summary><p class="lifeos-status" data-cloud-status></p><p data-cloud-remote></p><p>Tréninky zůstávají v telefonu. Automatická záloha funguje po přihlášení a zapnutí na vlastním zařízení. Cloud se nikdy automaticky nestahuje.</p><form data-cloud-login><label>E-mail účtu Life OS<input type="email" autocomplete="username" required></label><label>Heslo<input type="password" autocomplete="current-password" required></label><button class="blue full" type="submit">Přihlásit se</button></form><div data-cloud-commands hidden><button class="blue full" type="button" data-a="enable">Zapnout automatické zálohování</button><button class="ghost full" type="button" data-a="disable">Vypnout automatické zálohování</button><button class="blue full" type="button" data-a="upload">Odeslat do cloudu</button><button class="blue full" type="button" data-a="plan">Načíst plán od Dota</button><button class="ghost full" type="button" data-a="refresh">Obnovit stav cloudu</button><button class="ghost full" type="button" data-a="export">Stáhnout cloudovou zálohu (JSON)</button><button class="ghost full" type="button" data-a="restore">Obnovit telefon z cloudu</button><button class="ghost full" type="button" data-a="logout">Odhlásit se</button></div><p role="status" aria-live="polite" data-cloud-message></p><p class="lifeos-note">Při zapnutí se v zařízení zapamatuje přihlášení, nikoli heslo. Odhlášení ho odstraní. Bez internetu se data uloží místně, kopie se odešle po opětovném připojení.</p></details>';
   document.body.append(panel);ui={panel,details:panel.querySelector('details')};
   const form=panel.querySelector('form');
   form.onsubmit=e=>{e.preventDefault();const email=form.querySelector('[type=email]').value,password=form.querySelector('[type=password]').value;form.querySelector('[type=password]').value='';
-   run(()=>login(email,password)).then(()=>{if(getMeta()?.enabled&&session?.user.id===getMeta()?.userId)schedule(250);});};
+   run(async()=>{await login(email,password);await checkPlanUpdate(false);}).then(()=>{if(getMeta()?.enabled&&session?.user.id===getMeta()?.userId)schedule(250);});};
   panel.onclick=e=>{const a=e.target.closest('[data-a]')?.dataset.a;if(!a||busy)return;
    if(a==='enable')run(()=>enable()).then(ok=>{if(ok)schedule(250)});
    if(a==='disable')run(async()=>disable());
    if(a==='upload')run(()=>manualUpload());
-   if(a==='refresh')run(async()=>{await read();setMessage('Stav cloudu ověřen.');});
+   if(a==='plan')run(()=>pendingPlan?applyPendingPlan():checkPlanUpdate(true)).then(ok=>{if(ok===true&&getMeta()?.enabled)schedule(250);});
+   if(a==='refresh')run(async()=>{await read();setMessage('Stav cloudu ověřen.');await checkPlanUpdate(false);});
    if(a==='export')run(async()=>{downloadFile(await cloudBackup());setMessage('JSON uložen. Telefon se nezměnil.');});
    if(a==='restore')run(()=>restore()).then(ok=>{if(ok)location.reload()});
    if(a==='logout')run(()=>logout());
   };
   session=loadSession();renderUi();
-  if(session&&getMeta()?.enabled&&!getMeta()?.paused&&getMeta()?.userId===session.user.id)schedule(350);
-  else if(session)run(async()=>{await read();setMessage('Přihlášení obnoveno.');});
+  if(session)run(async()=>{await read();setMessage('Přihlášení obnoveno.');await checkPlanUpdate(false);}).then(()=>{if(session&&getMeta()?.enabled&&!getMeta()?.paused&&getMeta()?.userId===session.user.id)schedule(350);});
   root.addEventListener('online',()=>{if(getMeta()?.enabled)schedule(250);});
   document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&getMeta()?.enabled)schedule(700);});
   root.addEventListener('storage',e=>{if(e.key===META||e.key===AUTH){const m=getMeta(),s=loadSession();if(!s||session?.user.id!==s.user.id)session=s;changed();}});
  }
- const api={valid,canonical,meaningful,historyMissing,recorded,login,logout,enable,disable,manualUpload,autoOnce,cloudBackup,restore,read,notifyLocalSave,pauseForLocalRestore,renderIndicator,stateSummary,schedule,run};
+ const api={checkPlanUpdate,applyPendingPlan,valid,canonical,meaningful,historyMissing,recorded,login,logout,enable,disable,manualUpload,autoOnce,cloudBackup,restore,read,notifyLocalSave,pauseForLocalRestore,renderIndicator,stateSummary,schedule,run};
  if(root)mount();return api;
 });
