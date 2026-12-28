@@ -22,7 +22,8 @@
  const getMeta=()=>safeRead(D,META);
  function putMeta(x){D.setItem(META,JSON.stringify(x));}
  function localPayload(){const x=safeRead(D,STATE);if(!valid(x))throw failure('Místní trénink není platný. Nejprve ověř data v aplikaci.');return x;}
- function valid(p){return obj(p)&&Array.isArray(p.plans)&&p.plans.length===7&&p.plans.every(Array.isArray)&&obj(p.history)&&obj(p.datePlans);}
+ function validWalk(x){return obj(x)&&(x.removed===true||(Number.isFinite(x.minutes)&&x.minutes>=1&&x.minutes<=300&&Number.isFinite(x.speedKmh)&&x.speedKmh>=0.1&&x.speedKmh<=25&&Number.isFinite(x.inclinePct)&&x.inclinePct>=0&&x.inclinePct<=40));}
+ function valid(p){return obj(p)&&Array.isArray(p.plans)&&p.plans.length===7&&p.plans.every(Array.isArray)&&obj(p.history)&&obj(p.datePlans)&&(!Object.hasOwn(p,'treadmillHistory')||(obj(p.treadmillHistory)&&Object.values(p.treadmillHistory).every(validWalk)));}
  function canonical(v){if(Array.isArray(v))return '['+v.map(x=>canonical(x??null)).join(',')+']';if(obj(v))return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonical(v[k])).join(',')+'}';return JSON.stringify(v??null);}
  function meaningful(p){const x={...p};delete x.selectedDate;return canonical(x);}
  const fp=p=>deps.digest(meaningful(p));
@@ -42,7 +43,13 @@
    if(!Array.isArray(plan)){let current=null;for(const version of local.planVersions?.[r.d]||[]){if(version?.from<=r.date&&Array.isArray(version.plan)&&(!current||version.from>current.from))current=version;}plan=current?.plan||local.plans?.[r.d]||[];}
    const newName=plan?.[r.i]?.name;
    if(!obj(hit)||hit.weight===undefined||hit.weight===null||hit.weight===''||hit.reps===undefined||hit.reps===null||hit.reps===''||(oldName&&oldName!==newName))count++;
-  }return count;
+  }
+  // Cardio is separate from traditional sets. Missing saved walk records must not
+  // be silently erased by uploading an older device snapshot. Explicit tombstones are edits.
+  for(const [date,walk] of Object.entries(remote.treadmillHistory||{})){
+   if(validWalk(walk)&&walk.removed!==true&&!validWalk(local.treadmillHistory?.[date]))count++;
+  }
+  return count;
  }
  const failure=(m,status)=>Object.assign(new Error(m),{status});
  function validSession(s){return obj(s)&&typeof s.access_token==='string'&&typeof s.refresh_token==='string'&&typeof s.user?.id==='string'&&Number.isFinite(s.expires_at);}
